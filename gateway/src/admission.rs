@@ -154,8 +154,13 @@ impl Admission {
 mod tests {
     use super::*;
 
+    /// Both tests set the same env vars; run in parallel they read each
+    /// other's and fail or hang.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn admits_up_to_inflight_then_queues_then_rejects() {
+        let _env = ENV.lock().await;
         std::env::set_var("MAX_INFLIGHT", "2");
         std::env::set_var("MAX_QUEUE", "1");
         std::env::set_var("QUEUE_TIMEOUT_S", "10");
@@ -184,6 +189,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_never_rejects() {
+        let _env = ENV.lock().await;
         std::env::set_var("ADMISSION_ENABLED", "0");
         let a = Admission::from_env();
         assert!(!a.enabled());

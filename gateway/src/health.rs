@@ -30,6 +30,8 @@ pub struct HealthResponse {
 
 #[derive(Serialize)]
 pub struct BackendHealth {
+    /// `mlx` or `inference`; scripts/switch_backend.sh relies on it.
+    pub kind: &'static str,
     pub url: String,
     pub status: String,
     pub models: Option<serde_json::Value>,
@@ -72,6 +74,7 @@ async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<Health
         status: overall_status.to_string(),
         gateway: "healthy".to_string(),
         backend: BackendHealth {
+            kind: state.config.backend_kind.as_str(),
             url: backend_url,
             status: backend_status,
             models,
@@ -108,6 +111,7 @@ mod tests {
                 gateway_port: 3000,
                 backend_host: "127.0.0.1".into(),
                 backend_port: port,
+                backend_kind: crate::config::BackendKind::Mlx,
                 embedding_host: "127.0.0.1".into(),
                 embedding_port: 8001,
                 vlm_q4_port: 8082,
@@ -195,6 +199,7 @@ mod tests {
         let (status, Json(body)) = health_check(State(state_with_backend_port(port))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.status, "healthy");
+        assert_eq!(body.backend.kind, "mlx");
         assert!(body.backend.models.is_some());
     }
 }

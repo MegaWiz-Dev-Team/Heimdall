@@ -17,6 +17,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 
 use crate::admission::{AdmitGuard, Admitted};
+use crate::config::BackendKind;
 use crate::router::{self, ResolvedRoute};
 use crate::telemetry;
 use crate::AppState;
@@ -44,6 +45,25 @@ fn overloaded_response(
         .status(status)
         .header("content-type", "application/json")
         .header("retry-after", retry_after_s.to_string())
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// OpenAI-shaped 400 for a model the fixed-model backend does not serve.
+fn model_not_found_response(model: &str, served: &str) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": format!("Model '{model}' is not served. Available model: '{served}'."),
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+            "param": "model",
+        }
+    })
+    .to_string();
+    metrics::counter!("proxy_model_not_found_total").increment(1);
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header("content-type", "application/json")
         .body(Body::from(body))
         .unwrap()
 }
@@ -178,7 +198,15 @@ async fn handle_local_proxy(
         || path == "/v1/chat/completions"
         || path == "/v1/completions";
 
-    if is_completion_path && !model.is_empty() {
+    // A fixed-model backend never swaps: hotswap.sh would start mlx_lm.server
+    // beside it and exhaust memory.
+    if state.config.backend_kind == BackendKind::Inference {
+        let served = state.config.llm_model.as_str();
+        if is_completion_path && !model.is_empty() && model != served {
+            tracing::warn!("Refusing model '{}': backend serves only '{}'", model, served);
+            return Ok(model_not_found_response(model, served));
+        }
+    } else if is_completion_path && !model.is_empty() {
         let current_model = {
             let lock = state.active_model.read().unwrap();
             (*lock).clone()
@@ -237,7 +265,12 @@ async fn handle_local_proxy(
     // `chat_template_kwargs.enable_thinking` always wins; non-JSON or
     // non-chat payloads pass through untouched.
     let body_bytes = if is_completion_path {
-        inject_disable_thinking_default(body_bytes)
+        let body_bytes = inject_disable_thinking_default(body_bytes);
+        if state.config.backend_kind == BackendKind::Inference {
+            inject_mlx_defaults(body_bytes)
+        } else {
+            body_bytes
+        }
     } else {
         body_bytes
     };
@@ -320,6 +353,34 @@ fn inject_disable_thinking_default(body_bytes: Bytes) -> Bytes {
         );
     }
 
+    serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body_bytes)
+}
+
+/// Fill the generation defaults `mlx_lm.server` applies when a caller leaves
+/// them out, so callers get the same behaviour from the inference backend. Its
+/// own defaults sample, and leave the answer length unbounded.
+fn inject_mlx_defaults(body_bytes: Bytes) -> Bytes {
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+        return body_bytes;
+    };
+    let Some(obj) = json.as_object_mut() else {
+        return body_bytes;
+    };
+    let missing = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        obj.get(key).is_none_or(|v| v.is_null())
+    };
+    for (key, default) in [
+        ("temperature", serde_json::json!(0.0)),
+        ("top_p", serde_json::json!(1.0)),
+        ("top_k", serde_json::json!(0)),
+    ] {
+        if missing(obj, key) {
+            obj.insert(key.to_string(), default);
+        }
+    }
+    if missing(obj, "max_tokens") && missing(obj, "max_completion_tokens") {
+        obj.insert("max_tokens".to_string(), serde_json::json!(512));
+    }
     serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body_bytes)
 }
 
@@ -865,6 +926,168 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::local_only_list_contains;
+    use crate::config::{AppConfig, BackendKind};
+    use crate::AppState;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    /// A project directory whose `scripts/hotswap.sh` only leaves a marker.
+    struct FakeProject(std::path::PathBuf);
+
+    impl FakeProject {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("heimdall-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("scripts")).unwrap();
+            let script = dir.join("scripts/hotswap.sh");
+            std::fs::write(&script, "#!/bin/sh\necho \"$1\" > swapped\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(dir)
+        }
+
+        fn swapped_to(&self) -> Option<String> {
+            std::fs::read_to_string(self.0.join("swapped"))
+                .ok()
+                .map(|s| s.trim().to_string())
+        }
+    }
+
+    impl Drop for FakeProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn backend() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn state(kind: BackendKind, project: &FakeProject, backend: &MockServer) -> AppState {
+        let mut config = AppConfig::from_env();
+        config.backend_kind = kind;
+        config.backend_host = "127.0.0.1".into();
+        config.backend_port = backend.address().port();
+        config.llm_model = "gemma-4-26b".into();
+        config.project_dir = project.0.to_string_lossy().into_owned();
+        AppState {
+            active_model: Arc::new(std::sync::RwLock::new(config.llm_model.clone())),
+            config: Arc::new(config),
+            http_client: reqwest::Client::new(),
+            swap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            admission: Arc::new(crate::admission::Admission::from_env()),
+            tenant_cfg: None,
+            jwt_validator: None,
+        }
+    }
+
+    async fn chat(state: AppState, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let response = super::routes()
+            .with_state(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn inference_backend_refuses_another_model_and_never_hot_swaps() {
+        let project = FakeProject::new("inference-other");
+        let backend = backend().await;
+        // The long name is the same weights; it is still not the served name.
+        for name in ["mlx-community/gemma-4-26b-a4b-it-4bit", "gemma-4-26B", "other"] {
+            let (status, body) = chat(
+                state(BackendKind::Inference, &project, &backend),
+                serde_json::json!({"model": name, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            assert_eq!(project.swapped_to(), None, "{name} ran hotswap.sh");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(body["error"]["code"], "model_not_found", "{name}");
+        }
+        assert!(backend.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inference_backend_forwards_the_served_model_with_thinking_off() {
+        let project = FakeProject::new("inference-served");
+        let backend = backend().await;
+        let (status, _) = chat(
+            state(BackendKind::Inference, &project, &backend),
+            serde_json::json!({"model": "gemma-4-26b", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(project.swapped_to(), None);
+        let sent = backend.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        let sent: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[tokio::test]
+    async fn inference_backend_keeps_the_mlx_defaults_for_missing_fields() {
+        let project = FakeProject::new("inference-defaults");
+        let backend = backend().await;
+        let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
+        for body in [
+            serde_json::json!({"model": "gemma-4-26b", "messages": messages}),
+            serde_json::json!({"model": "gemma-4-26b", "messages": messages,
+                "temperature": 0.3, "top_p": 0.9, "top_k": 5, "max_completion_tokens": 700}),
+        ] {
+            let (status, _) = chat(state(BackendKind::Inference, &project, &backend), body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let sent: Vec<serde_json::Value> = backend
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(sent[0]["temperature"], 0.0);
+        assert_eq!(sent[0]["top_p"], 1.0);
+        assert_eq!(sent[0]["top_k"], 0);
+        assert_eq!(sent[0]["max_tokens"], 512);
+        // What the caller set is left alone; two token limits would be refused.
+        assert_eq!(sent[1]["temperature"], 0.3);
+        assert_eq!(sent[1]["top_p"], 0.9);
+        assert_eq!(sent[1]["top_k"], 5);
+        assert_eq!(sent[1]["max_completion_tokens"], 700);
+        assert!(sent[1].get("max_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn mlx_backend_still_hot_swaps() {
+        let project = FakeProject::new("mlx-other");
+        let backend = backend().await;
+        let (status, _) = chat(
+            state(BackendKind::Mlx, &project, &backend),
+            serde_json::json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(project.swapped_to().as_deref(), Some("other"));
+    }
 
     #[test]
     fn local_only_allowlist_matching() {

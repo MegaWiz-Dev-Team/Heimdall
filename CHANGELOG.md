@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- `BACKEND_KIND=inference`: the text LLM on :8081 can be `magnitude-engine` instead of `mlx_lm.server`. The gateway then answers another model name with 400 `model_not_found` and never hot-swaps. `/health` reports `backend.kind`.
+- `scripts/switch_backend.sh` moves :8081 between the two engines, keeps the other one disabled across reboots, and goes back to MLX if the new engine does not answer.
+
+### Changed
+- `install_daemons.sh` installs one :8081 backend, chosen by `BACKEND_KIND`.
+- `hotswap.sh` refuses to run while `com.asgard.heimdall-inference` is loaded.
+
 ## [0.3.0] - 2026-05-17
 ### Added
 - **Yggdrasil JWT authentication** (gateway 0.6.0). Heimdall now accepts RS256-signed JWTs issued by a Zitadel-backed Yggdrasil IdP alongside legacy static `API_KEYS`. JWKS and OIDC discovery responses are cached for 1 hour via `moka`. Audit events emit on `tracing` at INFO/WARN for Tyr ingestion.

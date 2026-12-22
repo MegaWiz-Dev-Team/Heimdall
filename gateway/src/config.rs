@@ -1,5 +1,35 @@
 /// Application configuration loaded from environment variables.
 
+/// Which engine serves the local text-LLM port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// `mlx_lm.server`: a request naming another model hot-swaps it.
+    Mlx,
+    /// `magnitude-engine`: one model fixed at load; never hot-swapped.
+    Inference,
+}
+
+impl BackendKind {
+    /// Parse `BACKEND_KIND`. Unset or empty means MLX. Any other unknown value
+    /// is an error: guessing MLX beside another engine would hot-swap.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") | Some("mlx") => Ok(Self::Mlx),
+            Some("inference") => Ok(Self::Inference),
+            Some(other) => Err(format!(
+                "BACKEND_KIND must be mlx or inference, got {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mlx => "mlx",
+            Self::Inference => "inference",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Gateway listen host
@@ -10,6 +40,8 @@ pub struct AppConfig {
     pub backend_host: String,
     /// Backend engine port
     pub backend_port: u16,
+    /// Backend engine kind (`BACKEND_KIND`, default mlx)
+    pub backend_kind: BackendKind,
     /// Embedding server host
     pub embedding_host: String,
     /// Embedding server port
@@ -71,6 +103,8 @@ impl AppConfig {
                 .unwrap_or_else(|_| "8081".into())
                 .parse()
                 .expect("BACKEND_PORT must be a number"),
+            backend_kind: BackendKind::parse(std::env::var("BACKEND_KIND").ok().as_deref())
+                .unwrap_or_else(|e| panic!("{e}")),
             embedding_host: std::env::var("EMBEDDING_HOST")
                 .unwrap_or_else(|_| "127.0.0.1".into()),
             embedding_port: std::env::var("EMBEDDING_PORT")
@@ -108,6 +142,15 @@ impl AppConfig {
         }
     }
 
+    /// Refuse a configuration that cannot serve: a fixed-model backend needs
+    /// the name it serves, or every request would be refused as unknown.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.backend_kind == BackendKind::Inference && self.llm_model.trim().is_empty() {
+            return Err("BACKEND_KIND=inference needs LLM_MODEL (the served model name)".into());
+        }
+        Ok(())
+    }
+
     /// JWT validation is enabled iff both issuer and audience are configured.
     pub fn jwt_enabled(&self) -> bool {
         self.yggdrasil_issuer.is_some() && self.jwt_audience.is_some()
@@ -142,6 +185,30 @@ mod tests {
         assert_eq!(config.gateway_port, 3000);
         assert_eq!(config.backend_host, "127.0.0.1");
         assert_eq!(config.backend_port, 8081);
+    }
+
+    #[test]
+    fn backend_kind_defaults_to_mlx_and_rejects_unknown_values() {
+        assert_eq!(BackendKind::parse(None), Ok(BackendKind::Mlx));
+        assert_eq!(BackendKind::parse(Some("")), Ok(BackendKind::Mlx));
+        assert_eq!(BackendKind::parse(Some("mlx")), Ok(BackendKind::Mlx));
+        assert_eq!(BackendKind::parse(Some("inference")), Ok(BackendKind::Inference));
+        for bad in ["Inference", "magnitude", "llama"] {
+            assert!(BackendKind::parse(Some(bad)).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn inference_backend_requires_a_served_model_name() {
+        let mut config = AppConfig::from_env();
+        config.backend_kind = BackendKind::Inference;
+        config.llm_model = " ".into();
+        assert!(config.validate().is_err());
+        config.llm_model = "gemma-4-26b".into();
+        assert!(config.validate().is_ok());
+        config.backend_kind = BackendKind::Mlx;
+        config.llm_model = "".into();
+        assert!(config.validate().is_ok());
     }
 
     #[test]

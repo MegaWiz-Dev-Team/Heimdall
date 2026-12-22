@@ -80,8 +80,14 @@ async fn main() {
 
     // Load config
     let config = AppConfig::from_env();
+    if let Err(e) = config.validate() {
+        tracing::error!("Invalid configuration: {e}");
+        eprintln!("Invalid configuration: {e}");
+        std::process::exit(78); // EX_CONFIG
+    }
     tracing::info!(
-        "⚡ Heimdall starting — backend: {}:{}",
+        "⚡ Heimdall starting — backend ({}): {}:{}",
+        config.backend_kind.as_str(),
         config.backend_host,
         config.backend_port
     );
