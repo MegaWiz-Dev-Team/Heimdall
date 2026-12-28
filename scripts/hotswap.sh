@@ -10,6 +10,13 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
+# Another engine owns :8081. Starting mlx_lm.server beside it runs the machine out
+# of memory, so refuse before touching .env, the plist or any process.
+if launchctl print "gui/$(id -u)/com.asgard.heimdall-inference" >/dev/null 2>&1; then
+    echo "❌ com.asgard.heimdall-inference serves :8081; hot-swap is disabled." >&2
+    exit 1
+fi
+
 echo "🔄 Hot-swapping model to: $NEW_MODEL"
 
 # 1. Safely update .env file for persistence

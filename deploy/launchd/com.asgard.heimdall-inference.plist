@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.asgard.heimdall-inference</string>
+
+    <!-- magnitude-engine (Apache-2.0), pinned build. Serves :8081 INSTEAD of
+         com.asgard.heimdall-mlx; the two do not fit in memory together, so
+         scripts/switch_backend.sh keeps exactly one of them enabled. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{INFERENCE_BIN}}</string>
+        <string>--model</string>
+        <string>{{INFERENCE_MODEL}}</string>
+        <string>--draft</string>
+        <string>{{INFERENCE_DRAFT}}</string>
+        <!-- Callers use this exact name -->
+        <string>--served-model</string>
+        <string>gemma-4-26b</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8081</string>
+        <string>--context-tokens</string>
+        <string>32768</string>
+        <!-- Per-chip kernel tuning is kept here, so only the first load tunes -->
+        <string>--cache-dir</string>
+        <string>{{INFERENCE_CACHE_DIR}}</string>
+        <string>--weight-cap</string>
+        <string>{{INFERENCE_WEIGHT_CAP}}</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>{{PROJECT_DIR}}</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>{{HOME}}</string>
+    </dict>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>{{PROJECT_DIR}}/logs/inference-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>{{PROJECT_DIR}}/logs/inference-stderr.log</string>
+</dict>
+</plist>

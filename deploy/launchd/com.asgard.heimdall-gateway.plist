@@ -6,6 +6,8 @@
 	<dict>
 		<key>API_KEYS</key>
 		<string>{{API_KEYS}}</string>
+		<key>BACKEND_KIND</key>
+		<string>{{BACKEND_KIND}}</string>
 		<key>BACKEND_PORT</key>
 		<string>8081</string>
 		<key>EMBEDDING_HOST</key>

@@ -177,6 +177,7 @@ mod tests {
             gateway_port: 8080,
             backend_host: "127.0.0.1".into(),
             backend_port: 8081,
+            backend_kind: crate::config::BackendKind::Mlx,
             embedding_host: "127.0.0.1".into(),
             embedding_port: 8001,
             vlm_q4_port: 8082,
